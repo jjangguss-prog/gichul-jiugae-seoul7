@@ -767,14 +767,15 @@ function cardState(id){ return S.cards[id]||(S.cards[id]={st:0,k:[],last:'',due:
 function buildQueue(five){
   const t=today(), now=Date.now(); const d=S.daily[t]||(S.daily[t]={new:0,rev:0,sec:0});
   const review=[], fresh=[], audit=[]; let wait=0, next=0;
-  const fs=focusSubj();
+  const G=gates(), fs=focusSubj(freshBy(G),G), gt=fs&&G[fs]?G[fs].tier:2;
   for(const c of D.cards){
     const s=cardState(c.id);
     if(s.st===2){ audit.push(c); continue; }
     // 1/3·2/3 카드는 마지막으로 맞힌 다음 날부터 나온다. 0/3은 due 날짜대로
     if(s.st===1){ if(!s.k.length){ if(s.due<=t) review.push(c); } else { const at=readyAt(s); if(at<=now) review.push(c); else { wait++; if(!next||at<next) next=at; } } }
-    else if(D.questions[c.q].subject===fs) fresh.push(c);
+    else if(D.questions[c.q].subject===fs&&gi(c)<=gt) fresh.push(c);
   }
+  fresh.sort((a,b)=>gi(a)-gi(b)); // 열린 등급 안에서는 A급 먼저(같은 등급끼리는 cards.json 순서 그대로)
   // 복습: 틀린 수 많은 것 먼저
   review.sort((a,b)=>cardState(b.id).miss-cardState(a.id).miss);
   // 지운 카드 몰래 검사: 하루 3장
@@ -784,28 +785,57 @@ function buildQueue(five){
     const f=Math.min(fresh.length, n-Math.min(review.length,2)), r=Math.min(review.length, n-f);
     const q=[...review.slice(0,r), ...fresh.slice(0,f)];
     if(aud) q.splice(Math.min(q.length,2),0,auditPick[0]);
-    return {q, review:review.length, fresh:fresh.length, deleted:audit.length, wait, next, fs};
+    return {q, review:review.length, fresh:fresh.length, deleted:audit.length, wait, next, fs, gt};
   }
   // 분량: 60분이면 복습 최대 45 + 새 카드 35 정도. 시간에 비례
   const m=S.minutes; const revN=Math.round(m*0.7), newN=Math.round(m*1.0);
   const q=[...review.slice(0,revN), ...fresh.slice(0,newN)];
   // 검사 카드는 중간중간 끼움
   auditPick.forEach((c,i)=>q.splice(Math.min(q.length, 5+i*8),0,c));
-  return {q, review:review.length, fresh:fresh.length, deleted:audit.length, wait, next, fs};
+  return {q, review:review.length, fresh:fresh.length, deleted:audit.length, wait, next, fs, gt};
 }
 // 새 카드 과목(11-01 PD, 공인중개사 앱에서 가져옴: 1회독은 한 과목을 쭉 보고 다음 과목으로). 새 카드는 지금 과목(S.focus)에서만 나오고,
 // 그 과목 안에서는 cards.json 순서(논점 묶음)대로다. 복습·지운 카드 검사는 모든 과목에서 섞여 나와, 회독이 늘수록 매일 전 과목을 보게 된다.
 // 지금 과목의 새 카드가 다 떨어지면 SUBJ_ORDER에서 새 카드가 남은 다음 과목으로 저절로 넘어간다. 오늘 탭 과목 표를 눌러 바꿀 수 있다.
 const SUBJ_ORDER=['con','adl','adm','loc']; // 헌법 → 행정법 → 행정학 → 지방자치론
-function freshBy(){ const o={}; for(const c of D.cards){ const s=S.cards[c.id]; if(!s||!s.st){ const k=D.questions[c.q].subject; o[k]=(o[k]||0)+1; } } return o; }
+// 등급 문(12-17 PD): 과목마다 1회독엔 A급 논점(3해 이상 나온 것)만, 2회독엔 B급(2해)까지, 3회독부터 C급(1해)도 새 카드로 나온다.
+// 과목의 n회독 = A급을 n번, B급을 n-1번, C급을 n-2번 본 상태(지운 카드는 끝난 것). A급을 다 한 번 보면 B급이 열리고,
+// A급을 두 번·B급을 한 번씩 보면 C급이 열린다. 복습·지운 카드 검사는 등급과 상관없이 나온다.
+const GI={A:0,B:1,C:2}, GOFF=[0,1,2], GNAME=['A급','B급','C급'];
+function gi(c){ const g=GI[D.questions[c.q].grade]; return g==null?2:g; }
+function seenOf(s){ return !s||!s.st?0:Math.max(1,s.seen||0); }
+// 과목별 {tier: 열린 등급(0=A급만, 1=B급까지, 2=전부), n:[등급별 안 본 카드 수]}
+function gates(){
+  const by={};
+  for(const c of D.cards){
+    const k=D.questions[c.q].subject, g=gi(c), s=S.cards[c.id], o=by[k]||(by[k]={n:[0,0,0],a1:1,a2:1,b1:1});
+    if(s&&s.st===2) continue;
+    const n=seenOf(s); if(!n) o.n[g]++;
+    if(g===0){ if(n<1) o.a1=0; if(n<2) o.a2=0; } else if(g===1&&n<1) o.b1=0;
+  }
+  for(const o of Object.values(by)) o.tier=!o.a1?0:(o.a2&&o.b1?2:1);
+  return by;
+}
+// 회독 계산(전체·과목 공통). list=[{g:등급 0~2, n:본 횟수, del:지움}]. k회독의 범위는 등급 g<k인 카드
+function passOf(list){
+  const live=list.filter(x=>!x.del);
+  const pass=live.length?Math.min(...live.map(x=>x.n+GOFF[x.g]))+1:0;
+  const at=k=>{ const sc=list.filter(x=>x.g<k), t=sc.length, del=sc.filter(x=>x.del).length, done=sc.filter(x=>!x.del&&x.n+GOFF[x.g]>=k).length; return {t,del,done,pct:t?100*(del+done)/t:100}; };
+  return Object.assign({pass,live:live.length,at}, at(pass||3));
+}
+function scopeName(k){ return k<=1?'A급':k===2?'A·B급':'전체'; }
+// 지금 열린 등급의 안 본 카드 수(과목별)
+function freshBy(G){ G=G||gates(); const o={}; for(const [k,v] of Object.entries(G)){ const n=v.n.slice(0,v.tier+1).reduce((a,b)=>a+b,0); if(n) o[k]=n; } return o; }
 // PD가 과목 표에서 직접 고른 과목(S.focusUser)은 새 카드가 떨어질 때까지 그대로 둔다. 저절로 잡힌 과목은 매번 SUBJ_ORDER에서
 // 새 카드가 남은 첫 과목으로 다시 잡는다(카드가 없던 과목이 들어오면 순서대로 거기부터)
-function focusSubj(fb){
-  fb=fb||freshBy(); const f=S.focus||'';
+function focusSubj(fb,G){
+  G=G||gates(); fb=fb||freshBy(G); const f=S.focus||'';
   if(f&&fb[f]&&S.focusUser) return f;
-  const n=SUBJ_ORDER.find(x=>fb[x])||'';
+  // 낮은 등급이 남은 과목 먼저: 네 과목 A급을 다 돌고 나서 B급, 그다음 C급으로 간다
+  const low=x=>G[x].n.findIndex((v,g)=>v&&g<=G[x].tier), cand=SUBJ_ORDER.filter(x=>fb[x]);
+  const n=cand.sort((a,b)=>low(a)-low(b)||SUBJ_ORDER.indexOf(a)-SUBJ_ORDER.indexOf(b))[0]||'';
   if(n!==f||(S.focusUser&&!fb[f])){
-    if(f&&n&&n!==f) S.notice=(S.notice?S.notice+' ':'')+(fb[f]?`새 카드는 이제 ${SUBJ[n]}에서 나옵니다(과목 순서: 헌법 → 행정법 → 행정학 → 지방자치론). 다른 과목은 맨 위 과목 표를 누르면 바뀝니다.`:`✓ ${SUBJ[f]} 새 카드를 다 봤습니다. 이제 새 카드는 ${SUBJ[n]}에서 나옵니다.`);
+    if(f&&n&&n!==f) S.notice=(S.notice?S.notice+' ':'')+(fb[f]?`새 카드는 이제 ${SUBJ[n]}에서 나옵니다(과목 순서: 헌법 → 행정법 → 행정학 → 지방자치론). 다른 과목은 맨 위 과목 표를 누르면 바뀝니다.`:`✓ ${SUBJ[f]}에서 지금 열린 새 카드를 다 봤습니다. 이제 새 카드는 ${SUBJ[n]} ${GNAME[low(n)]}에서 나옵니다.`);
     S.focus=n; S.focusUser=0; save();
   }
   return n;
@@ -852,8 +882,8 @@ function splashInfo(){
 function header(){
   const p=passInfo();
   document.getElementById('subtitle').textContent=`${EXAM_NAME} D-${daysLeft()} · ${p.live?`${p.pass}회독 ${pct(p.pct)}`:'다 지움'} · 지움 ${p.del}`;
-  document.getElementById('bar').style.width=(100*p.del/p.total).toFixed(2)+'%';
-  document.getElementById('bar2').style.width=(100*p.done/p.total).toFixed(2)+'%';
+  document.getElementById('bar').style.width=(100*p.sDel/(p.sT||1)).toFixed(2)+'%';
+  document.getElementById('bar2').style.width=(100*p.done/(p.sT||1)).toFixed(2)+'%';
 }
 // 회독: n회독 = 지우지 않은 카드를 전부 n번 이상 본 상태. 지운 카드는 어느 회독에서나 끝난 것으로 친다.
 // 지금 회독 = 지우지 않은 카드 중 가장 적게 본 횟수 + 1
@@ -863,9 +893,9 @@ function passInfo(){
     const s=S.cards[c.id], g=D.questions[c.q].grade, G=byG[g]||(byG[g]={t:0,del:0,seen:[]}); G.t++;
     if(s&&s.st===2){ del++; G.del++; } else { const n=s?s.seen||0:0; seen.push(n); G.seen.push(n); }
   }
-  const live=seen.length, pass=live?Math.min(...seen)+1:0;
-  const doneAt=k=>seen.filter(x=>x>=k).length, done=live?doneAt(pass):0;
-  return {total, del, live, pass, done, pct:100*(del+done)/total, at:k=>100*(del+doneAt(k))/total, byG};
+  const P=passOf(D.cards.map(c=>{ const s=S.cards[c.id]; return {g:gi(c), n:seenOf(s), del:!!(s&&s.st===2)}; }));
+  // total·del은 카드 전체, sT·sDel·done은 지금 회독 범위(1회독 A급, 2회독 A·B급, 3회독부터 전체)
+  return {total, del, live:P.live, pass:P.pass, done:P.done, sT:P.t, sDel:P.del, pct:P.pct, at:k=>P.at(k).pct, byG};
 }
 function pct(x){ return (x>0&&x<1?x.toFixed(1):Math.floor(x))+'%'; }
 // 본 기록(패턴 S.pat, 개념서 섹션 S.book.read): {n:본 날 수, d:마지막 본 날}. 열면 저절로 적고 하루에 한 번만 센다.
@@ -883,6 +913,8 @@ function renderToday(){
   const info=buildQueue(); const t=today(); const d=allDaily()[t];
   const acc=accuracy();
   const pi=passInfo(); if(pi.live&&pi.pass>(S.passMax||1)){ S.notice=(S.notice?S.notice+' ':'')+`🎉 ${pi.pass-1}회독 끝! 이제 ${pi.pass}회독째입니다.`; S.passMax=pi.pass; }
+  { const G=gates(), old=S.gate, cur={}; for(const [k,v] of Object.entries(G)){ cur[k]=v.tier; if(old&&v.tier>(old[k]||0)&&v.n[v.tier]) S.notice=(S.notice?S.notice+' ':'')+`🔓 ${SUBJ[k]} ${v.tier}회독 끝! 이제 ${GNAME[v.tier]} 논점 카드도 새 카드로 나옵니다.`; }
+    if(JSON.stringify(cur)!==JSON.stringify(old||null)){ S.gate=cur; save(); } }
   if(S.notice){ NOTE=(NOTE?NOTE+' ':'')+S.notice; delete S.notice; save(); } // 개념서·패턴을 늦게 불러와 다시 그려도 알림이 남게, 공부를 시작할 때까지 띄운다
   main.innerHTML=`${NOTE?`<div class="card note pre" style="margin-top:0">${esc(NOTE)}</div>`:''}
   ${progressHtml(pi)}
@@ -890,7 +922,7 @@ function renderToday(){
     <div class="row"><b style="font-size:20px">오늘 ${S.minutes}분</b><span class="muted">${t}</span></div>
     <div class="stat">
       <div><b>${info.review}</b><span>복습할 카드</span></div>
-      <div><b>${info.fresh}</b><span>새 카드${info.fs?` (${SUBJ[info.fs]})`:''}</span></div>
+      <div><b>${info.fresh}</b><span>새 카드${info.fs?` (${SUBJ[info.fs]} ${['A급','A·B급','전체'][info.gt]})`:''}</span></div>
       <div><b>${info.deleted}</b><span>지운 카드</span></div>
     </div>
     <p class="muted">오늘 한 것: 새 카드 ${d.new}장, 복습 ${d.rev}장, ${Math.round(d.sec/60)}분</p>
@@ -922,9 +954,9 @@ function renderToday(){
       <li><b>서로 다른 날 3번 연속</b> 맞히면 저절로 지워진다. 하루에 한 번만 센다(같은 날 또 맞힌 건 안 친다). 한 번이라도 틀리면 0부터. 카드 위 ●●○가 지금 연속 기록이다.</li>
       <li>세 번째는 <b>지우기 시험</b>이다. 실전처럼 회색 칠 없이, 이 카드 문장 그대로이거나 논점 자리가 반대인 문장(다른 회차에 실제로 나온 기출, 또는 틀린 기출을 바로잡은 문장)이 나온다. 지어낸 문장은 내지 않는다. 답만 외웠으면 여기서 걸린다. 맞혔어도 답만 외운 것 같으면 뒷면의 <b>↩ 답만 외운 것 같아요</b>로 남긴다.</li>
       <li>지운 카드는 하루 3장씩 몰래 다시 나온다(이것도 바꾼 문장일 수 있다). 틀리면 되살아난다. 현황 탭에서 지운 카드를 한꺼번에 다시 점검할 수도 있다.</li>
-      <li>맨 위 <b>전체 진도</b>: 지우지 않은 카드를 전부 한 번씩 보면 1회독, 두 번씩 보면 2회독. 지운 카드는 끝난 것으로 친다.</li>
+      <li><b>회독과 등급</b>: 1회독은 A급 논점(5년 중 3해 이상 나온 것)만 본다. A급을 다 한 번 보면 그 과목 2회독이 되어 B급(2해)이 열리고, A급을 두 번·B급을 한 번 보면 3회독이 되어 C급(1해)까지 열린다. 지운 카드는 끝난 것으로 친다.</li>
       <li><b>계산 카드</b>: 번호(①~④)를 고른다. 식이 안 떠오르면 아무거나 누르고 풀이를 읽는다.</li>
-      <li><b>과목</b>: 새 카드는 한 과목씩 나온다(1회독은 한 과목을 쭉 보고 다음 과목으로: 헌법 → 행정법 → 행정학 → 지방자치론). 복습과 지운 카드 검사는 모든 과목에서 섞여 나와서, 회독이 늘수록 매일 전 과목을 보게 된다. 맨 위 과목 표에서 다른 과목을 누르면 새 카드 과목이 바뀐다.</li>
+      <li><b>과목</b>: 새 카드는 한 과목씩 나온다(헌법 → 행정법 → 행정학 → 지방자치론 순서로 네 과목 A급을 먼저 돌고, 그다음 B급, C급). 복습과 지운 카드 검사는 모든 과목에서 섞여 나와서, 회독이 늘수록 매일 전 과목을 보게 된다. 맨 위 과목 표에서 다른 과목을 누르면 새 카드 과목이 바뀐다.</li>
       <li>논점별 보기와 실전(한 과목을 시간 재고 풀기)은 <b>자료</b> 탭에 있다.</li>
     </ol>
   </div>`;
@@ -937,15 +969,16 @@ function renderToday(){
 // 오늘 탭 '전체 진도': 몇 회독째인지, 그 회독이 몇 % 됐는지
 function progressHtml(p){
   if(!p.live) return `<div class="card prog"><div class="big">✂ 전부 지웠습니다</div><p class="muted" style="margin:6px 0 0">지운 카드 검사만 하루 3장씩 나옵니다.</p></div>`;
-  const w=x=>(100*x/p.total).toFixed(2)+'%', left=p.live-p.done;
+  const w=x=>(100*x/(p.sT||1)).toFixed(2)+'%', left=p.sT-p.sDel-p.done;
   // 회독 칸: 지금 회독과 그다음 두 회독. 끝낸 회독은 빼고, 회독이 넘어가면 칸이 한 칸씩 밀린다(4·5·6회독 → 5·6·7회독)
   const chips=[p.pass,p.pass+1,p.pass+2].map(k=>`<span class="${k===p.pass?'on':''}">${k}회독 ${pct(p.at(k))}</span>`).join('');
   return `<div class="card prog">
-    <div class="hd"><span class="ps">전체 진도</span><span class="muted" style="font-size:12px">카드 ${p.total.toLocaleString()}장</span></div>
+    <div class="hd"><span class="ps">전체 진도</span><span class="muted" style="font-size:12px">${p.pass<3?`${p.pass}회독 범위 ${scopeName(p.pass)} ${p.sT.toLocaleString()}장 · `:''}카드 ${p.total.toLocaleString()}장</span></div>
     <div class="big">${p.pass}회독째 ${pct(p.pct)}</div>
-    <div class="sbar"><i class="d" style="width:${w(p.del)}"></i><i class="s" style="width:${w(p.done)}"></i></div>
-    <div class="leg"><span class="d">지움 ${p.del}</span><span class="s">${p.pass===1?'본 카드':p.pass+'번 본 카드'} ${p.done}</span><span>${p.pass===1?'안 본 카드':'아직'} ${left}</span></div>
+    <div class="sbar"><i class="d" style="width:${w(p.sDel)}"></i><i class="s" style="width:${w(p.done)}"></i></div>
+    <div class="leg"><span class="d">지움 ${p.sDel}</span><span class="s">${p.pass===1?'본 카드':'이번 회독에 본 카드'} ${p.done}</span><span>${p.pass===1?'안 본 카드':'아직'} ${left}</span></div>
     <div class="passes">${chips}</div>
+    <div class="muted" style="font-size:12.5px;margin-top:6px">과목마다 1회독은 <b>A급</b>(3해 이상 나온 논점)만, 2회독은 <b>B급</b>(2해)까지, 3회독부터 <b>C급</b>(1해)도 나옵니다.</div>
     ${subjHtml()}
     ${paceHtml(p)}
   </div>`;
@@ -953,25 +986,26 @@ function progressHtml(p){
 function mdw(d){ const x=new Date(d+'T00:00:00'); return `${x.getMonth()+1}/${x.getDate()}(${'일월화수목금토'[x.getDay()]})`; }
 // 과목 표: 과목마다 회독·지움, 새 카드가 나오는 과목(▶). 새 카드가 남은 다른 과목을 누르면 그 과목으로 바꾼다
 function subjHtml(){
-  const fb=freshBy(), fs=focusSubj(fb), by={};
-  for(const c of D.cards){ const k=D.questions[c.q].subject, s=S.cards[c.id], o=by[k]||(by[k]={t:0,del:0,seen:[]}); o.t++; if(s&&s.st===2) o.del++; else o.seen.push(s?s.seen||0:0); }
+  const G=gates(), fb=freshBy(G), fs=focusSubj(fb,G), by={};
+  for(const c of D.cards){ const k=D.questions[c.q].subject, s=S.cards[c.id], o=by[k]||(by[k]={t:0,del:0,list:[]}); o.t++; const d=!!(s&&s.st===2); if(d) o.del++; o.list.push({g:gi(c), n:seenOf(s), del:d}); }
   return `<div class="subj">${SUBJECTS.map(x=>{ const o=by[x.id];
     if(!o) return `<div class="sr none"><span class="nm">${x.name}</span><span class="muted">카드 만드는 중</span></div>`;
-    const pass=o.seen.length?Math.min(...o.seen)+1:0, done=o.seen.filter(n=>n>=pass).length, pc=pass?100*(o.del+done)/o.t:100;
+    const P=passOf(o.list), pass=P.pass, pc=P.pct, tr=G[x.id]?G[x.id].tier:2;
     const on=x.id===fs, can=!on&&fb[x.id], tg=can?`button data-focus="${x.id}"`:'div';
-    return `<${tg} class="sr${on?' on':''}"><span class="nm">${on?'▶ ':''}${x.name}</span><span>${pass?`${pass}회독 ${pct(pc)}`:'다 지움'}</span><span class="muted">${on?`새 카드 ${fb[x.id]} · `:''}지움 ${o.del}/${o.t}</span></${can?'button':'div'}>`; }).join('')}</div>`;
+    return `<${tg} class="sr${on?' on':''}"><span class="nm">${on?'▶ ':''}${x.name}</span><span>${pass?`${pass}회독 ${pct(pc)}`:'다 지움'}</span><span class="muted">${pass&&tr<2?`${['A급만','B급까지'][tr]} · `:''}${on?`새 카드 ${fb[x.id]} · `:''}지움 ${o.del}/${o.t}</span></${can?'button':'div'}>`; }).join('')}</div>`;
 }
 // 지금 속도로 새 카드를 언제 다 보나. 새 카드는 '시작' 한 번에 하루 시간(분)만큼 나온다
 function paceHtml(p){
   const t=today(), lastDay=addDays(EXAM_DAY,-1); if(t>lastDay) return '';
-  const fb=freshBy(), all=Object.values(fb).reduce((a,b)=>a+b,0), fs=focusSubj(fb);
+  const G=gates(), fb=freshBy(G), all=Object.values(fb).reduce((a,b)=>a+b,0), fs=focusSubj(fb,G);
+  const locked=Object.values(G).reduce((a,v)=>a+v.n.slice(v.tier+1).reduce((x,y)=>x+y,0),0);
   const empty=SUBJECTS.filter(x=>!D.cards.some(c=>D.questions[c.q].subject===x.id)).map(x=>x.name);
   const note=`<div class="muted" style="font-size:12.5px;margin-top:2px">새 카드는 ▶ 과목에서만, 복습은 모든 과목에서 나옵니다.${empty.length?` ${empty.join('·')} 카드는 만드는 중이라 들어오면 새 카드가 늘어납니다.`:''}</div>`;
-  if(!all) return `<div class="pace">새 카드는 다 봤습니다. 회독은 복습 카드로 저절로 채워집니다.${note}</div>`;
+  if(!all) return `<div class="pace">${locked?`지금 열린 새 카드는 다 봤습니다. 복습으로 회독이 차면 다음 등급 ${locked}장이 열립니다.`:'새 카드는 다 봤습니다. 회독은 복습 카드로 저절로 채워집니다.'}${note}</div>`;
   const per=Math.round(S.minutes*1.0), todayLeft=Math.max(0,per-((allDaily()[t]||{}).new||0));
   const fin=rem=>rem<=todayLeft?t:addDays(t,Math.ceil((rem-todayLeft)/per));
   const endAll=fin(all);
-  return `<div class="pace">하루 새 카드 ${per}장이면 ${fs?`${SUBJ[fs]} <b>${mdw(fin(fb[fs]))}</b> · `:''}있는 카드 전부 <b>${mdw(endAll)}</b>${endAll<=lastDay?' · 시험 전 ✓':''}${note}</div>`;
+  return `<div class="pace">하루 새 카드 ${per}장이면 ${fs?`${SUBJ[fs]} <b>${mdw(fin(fb[fs]))}</b> · `:''}지금 열린 새 카드 전부 <b>${mdw(endAll)}</b>${endAll<=lastDay?' · 시험 전 ✓':''}${note}</div>`;
 }
 function accuracy(){
   const res={};
